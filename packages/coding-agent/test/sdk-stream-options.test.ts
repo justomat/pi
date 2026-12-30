@@ -9,7 +9,7 @@ import {
 	normalizeContext,
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
@@ -147,38 +147,60 @@ describe("createAgentSession stream options", () => {
 		}
 	}
 
-	async function createCacheWarmingSession(populate?: (manager: SessionManager, model: Model<Api>) => void) {
+	async function createCacheWarmingSession(
+		options: {
+			populate?: (manager: SessionManager, model: Model<Api>) => void;
+			/** Select a virtual model that routes every request to the physical model. */
+			virtual?: boolean;
+			promptCacheSeconds?: number;
+		} = {},
+	) {
 		const model: Model<Api> = {
 			...createModel("anthropic-messages"),
 			cost: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5 },
-			promptCache: { short: 300 },
+			promptCache: { short: options.promptCacheSeconds ?? 300 },
 		};
 		const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
 		await authStorage.modify(model.provider, async () => ({ type: "api_key", key: "test-api-key" }));
 		const modelRegistry = await createModelRegistry(authStorage, join(agentDir, "models.json"));
-		let providerCalls = 0;
+		const requestModels: string[] = [];
 		modelRegistry.registerProvider(model.provider, {
 			api: model.api,
-			streamSimple: () => {
-				providerCalls++;
+			baseUrl: model.baseUrl,
+			models: [{ ...model, reasoning: false }],
+			streamSimple: (requestModel) => {
+				requestModels.push(`${requestModel.provider}/${requestModel.id}`);
 				return createDoneStream(model.api, 100_000);
 			},
 		});
+		const modelRuntime = getModelRuntime(modelRegistry);
+		if (options.virtual) {
+			modelRuntime.registerVirtualModel({
+				provider: "router",
+				id: "auto",
+				name: "Auto",
+				route: () => ({ model: modelRuntime.getModel(model.provider, model.id)!, thinkingLevel: "off" }),
+			});
+		}
 		const sessionManager = SessionManager.inMemory(cwd);
-		populate?.(sessionManager, model);
+		options.populate?.(sessionManager, model);
 		const { session } = await createAgentSession({
 			cwd,
 			agentDir,
-			model,
-			modelRuntime: getModelRuntime(modelRegistry),
+			model: options.virtual ? modelRuntime.getModel("router", "auto") : model,
+			modelRuntime,
 			settingsManager: SettingsManager.inMemory({ cacheWarming: "idle" }),
 			sessionManager,
 		});
 		return {
+			model,
 			session,
-			providerCalls: () => providerCalls,
+			sessionManager,
+			requestModels,
+			providerCalls: () => requestModels.length,
 			dispose: () => {
 				session.dispose();
+				if (options.virtual) modelRuntime.unregisterVirtualModel("router", "auto");
 				modelRegistry.unregisterProvider(model.provider);
 			},
 		};
@@ -201,14 +223,50 @@ describe("createAgentSession stream options", () => {
 		}
 	});
 
+	it("warms the routed request while a virtual model stays selected", async () => {
+		// A five-minute cache would refresh after 4m30s; an 11-second one refreshes after one second.
+		const fixture = await createCacheWarmingSession({ virtual: true, promptCacheSeconds: 11 });
+		try {
+			await fixture.session.prompt("test");
+			const status = fixture.session.cacheWarmingStatus;
+			expect(status?.state).toBe("scheduled");
+			// Economics come from the physical model; the virtual model has no prices.
+			expect(status?.decision).toMatchObject({ economicsAvailable: true, action: "warm" });
+
+			await vi.waitFor(() => expect(fixture.providerCalls()).toBe(2), { timeout: 5000 });
+			expect(fixture.requestModels).toEqual(["capture-provider/capture-model", "capture-provider/capture-model"]);
+			await vi.waitFor(() =>
+				expect(fixture.sessionManager.getBranch().filter((entry) => entry.type === "usage")).toMatchObject([
+					{ kind: "cache_warm", provider: "capture-provider", model: "capture-model" },
+				]),
+			);
+
+			// A later response from another physical model means the router moved on.
+			const messages = fixture.session.agent.state.messages;
+			const response = createDoneMessage(fixture.model.api);
+			fixture.session.agent.state.messages = [...messages, { ...response, model: "other-model" }];
+			expect(fixture.session.cacheWarmingStatus?.reason).toBe("conversation context changed");
+			fixture.session.agent.state.messages = [...messages, response];
+			expect(fixture.session.cacheWarmingStatus?.state).toBe("scheduled");
+
+			// Selecting another model ends warming: the next request no longer goes through the router.
+			await fixture.session.setModel(fixture.model);
+			expect(fixture.session.cacheWarmingStatus?.reason).toBe("conversation context changed");
+		} finally {
+			fixture.dispose();
+		}
+	});
+
 	it("waits for the next request instead of restoring cache warming", async () => {
-		const fixture = await createCacheWarmingSession((manager, model) => {
-			manager.appendModelChange(model.provider, model.id);
-			manager.appendThinkingLevelChange("off");
-			manager.appendMessage({ role: "user", content: "test", timestamp: Date.now() - 60_000 });
-			const assistant = { ...createDoneMessage(model.api, 100_000), timestamp: Date.now() - 59_000 };
-			manager.appendMessage(assistant);
-			manager.appendUsage("cache_warm", model.provider, model.id, assistant.usage);
+		const fixture = await createCacheWarmingSession({
+			populate: (manager, model) => {
+				manager.appendModelChange(model.provider, model.id);
+				manager.appendThinkingLevelChange("off");
+				manager.appendMessage({ role: "user", content: "test", timestamp: Date.now() - 60_000 });
+				const assistant = { ...createDoneMessage(model.api, 100_000), timestamp: Date.now() - 59_000 };
+				manager.appendMessage(assistant);
+				manager.appendUsage("cache_warm", model.provider, model.id, assistant.usage);
+			},
 		});
 		try {
 			expect(fixture.providerCalls()).toBe(0);

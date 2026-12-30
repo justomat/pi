@@ -39,7 +39,7 @@ import {
 	createWriteTool,
 	withFileMutationQueue,
 } from "./tools/index.ts";
-import { getBranchSelection } from "./virtual-models.ts";
+import { findLatestResponse, getBranchSelection, isVirtualModel } from "./virtual-models.ts";
 
 // Preserve the pre-0.81 fallback for extensions that construct Agent instances
 // or invoke low-level agent loops without supplying streamFn. Agent core remains
@@ -347,19 +347,29 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					: headers,
 		};
 	};
-	// Warm only requests for the selected model. Requests a virtual selection routed, or that an
-	// extension redirected, may not be repeated by the next request, so warming them could be wasted.
+	// Warm only requests the next request is expected to repeat. Under a physical selection that is a
+	// request for the selected model: one an extension redirected may not be repeated. Under a virtual
+	// selection every request is routed, so warming the routed request assumes the router picks the same
+	// model again, as routers do with `previous`. It stops when the selection changes or a later
+	// response came from another model.
 	const cacheContextIsCurrent = (requestModel: Model<any>) => {
 		const messages = agent.state.messages;
+		const routed = isVirtualModel(agent.state.model);
+		const selectedModel = routed ? agent.state.model : requestModel;
 		return () => {
 			const currentModel = agent.state.model;
 			const currentMessages = agent.state.messages;
-			return (
-				currentModel.provider === requestModel.provider &&
-				currentModel.id === requestModel.id &&
-				messages.length <= currentMessages.length &&
-				messages.every((message, index) => currentMessages[index] === message)
-			);
+			if (
+				currentModel.provider !== selectedModel.provider ||
+				currentModel.id !== selectedModel.id ||
+				messages.length > currentMessages.length ||
+				!messages.every((message, index) => currentMessages[index] === message)
+			) {
+				return false;
+			}
+			if (!routed) return true;
+			const later = findLatestResponse(currentMessages.slice(messages.length));
+			return !later || (later.provider === requestModel.provider && later.model === requestModel.id);
 		};
 	};
 	const transformProviderPayload = async (payload: unknown) => {
